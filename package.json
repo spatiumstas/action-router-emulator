@@ -1,0 +1,21 @@
+{
+  "name": "action-router-emulator",
+  "version": "0.1.0",
+  "description": "GitHub Action to boot and test OpenWrt/router firmware",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "esbuild src/main.ts --bundle --minify --platform=node --target=node24 --format=cjs --outfile=dist/index.cjs && esbuild src/post.ts --bundle --minify --platform=node --target=node24 --format=cjs --outfile=dist/post.cjs",
+    "test": "node --experimental-strip-types --test test/*.test.ts"
+  },
+  "dependencies": {
+    "@actions/cache": "^4.0.0",
+    "@actions/core": "^1.11.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.8.0"
+  }
+}

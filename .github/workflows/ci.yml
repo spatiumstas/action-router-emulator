@@ -1,0 +1,83 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+      - name: Verify dist/ is up to date
+        run: git diff --exit-code dist/
+
+  e2e:
+    needs: check
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            preset: cudy-wr3000p-v1
+            openwrt: '25.12.5'
+            expect_arch: aarch64
+          - runner: ubuntu-latest
+            preset: zbtlink-zbt-wg3526-16m
+            openwrt: '24.10.0'
+            expect_arch: mips
+          - runner: ubuntu-24.04-arm
+            preset: cudy-wr3000p-v1
+            openwrt: '25.12.5'
+            expect_arch: aarch64
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Start OpenWrt ${{ matrix.openwrt }} (${{ matrix.preset }})
+        id: router
+        uses: ./
+        with:
+          preset: ${{ matrix.preset }}
+          openwrt-version: ${{ matrix.openwrt }}
+          wan-mode: offline
+          lan-mode: user
+
+      - name: Verify SSH and board info
+        run: |
+          out=$(ssh -i "${{ steps.router.outputs.ssh-key }}" \
+            -o StrictHostKeyChecking=no \
+            -o UserKnownHostsFile=/dev/null \
+            -o BatchMode=yes \
+            -o ConnectTimeout=15 \
+            -p "${{ steps.router.outputs.ssh-port }}" \
+            root@127.0.0.1 "uname -m && cat /etc/openwrt_release")
+          echo "$out"
+          echo "$out" | grep -qi "${{ matrix.expect_arch }}"
+          echo "$out" | grep -q "${{ matrix.openwrt }}"
+
+      - name: Verify LuCI HTTP endpoint
+        run: |
+          for i in $(seq 30); do
+            code=$(curl -s -m 5 -o /tmp/luci.html -w '%{http_code}' \
+              "http://127.0.0.1:${{ steps.router.outputs.http-port }}/cgi-bin/luci/" || true)
+            case "$code" in
+              200|403) grep -q luci-static /tmp/luci.html && break ;;
+            esac
+            sleep 2
+          done
+          echo "LuCI HTTP status: $code"
+          grep -q luci-static /tmp/luci.html

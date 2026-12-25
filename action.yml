@@ -1,0 +1,108 @@
+name: 'Router Emulator'
+description: 'Boot an emulated hardware router (OpenWrt / custom firmware) for CI testing'
+author: 'spatiumstas'
+
+branding:
+  icon: 'cpu'
+  color: 'blue'
+
+inputs:
+  preset:
+    description: 'Board preset name (from presets/*.ini, e.g. cudy-wr3000p-v1, zbtlink-zbt-wg3526-16m) or path to a custom .ini file'
+    required: false
+    default: 'cudy-wr3000p-v1'
+  emulator-version:
+    description: 'Release version of stavultras/router-emulator (e.g. 4.2, 4.2.1, or latest)'
+    required: false
+    default: 'latest'
+  openwrt-version:
+    description: 'OpenWrt version to download and build flash for (e.g. 25.12.5, 24.10.0, snapshot). Ignored when dump-dir is set.'
+    required: false
+    default: '25.12.5'
+  dump-dir:
+    description: 'Path to an existing flash dump directory (*mtdN* or *.emmc.img). Skips OpenWrt download/prepare.'
+    required: false
+    default: ''
+  wan-mode:
+    description: 'WAN networking mode: offline (DHCP, no internet), user (NAT with internet), or none'
+    required: false
+    default: 'offline'
+  lan-mode:
+    description: 'LAN networking mode: user (127.0.0.1 port forwards) or none'
+    required: false
+    default: 'user'
+  lan-ip:
+    description: 'Override router LAN IP for user-mode port forwarding (default from preset or 192.168.1.1)'
+    required: false
+    default: ''
+  lan-forwards:
+    description: 'Comma- or semicolon-separated host:guest[/tcp|/udp] port forwards for lan-mode=user (default protocol: tcp; udp entries automatically pass restrict=off to libslirp)'
+    required: false
+    default: '8080:80,8443:443,8022:22'
+  machine-options:
+    description: 'Additional comma-separated QEMU machine options passed to emulator.sh -o (e.g. ram=1024)'
+    required: false
+    default: ''
+  usb-dir:
+    description: 'Host directory to expose to the router as a FAT16 USB flash drive (-u)'
+    required: false
+    default: ''
+  wan-extra:
+    description: 'Extra QEMU netdev options appended to WAN user-mode netdev (WAN_EXTRA, e.g. guestfwd)'
+    required: false
+    default: ''
+  lan-extra:
+    description: 'Extra QEMU netdev options appended to LAN user-mode netdev (LAN_EXTRA)'
+    required: false
+    default: ''
+  wait-for:
+    description: 'Boot readiness strategy: openwrt, console:<regex>, http:<path> (accepts 2xx/3xx/401/403), tcp:<port>, or none'
+    required: false
+    default: 'openwrt'
+  boot-timeout:
+    description: 'Maximum seconds to wait for router readiness'
+    required: false
+    default: '480'
+  setup-ssh:
+    description: 'Inject an SSH key into OpenWrt /etc/dropbear/authorized_keys over serial console (auto-generated for wait-for=openwrt when ssh-public-key is empty; requires ssh-public-key for wait-for=console:)'
+    required: false
+    default: 'true'
+  ssh-public-key:
+    description: 'Optional SSH public key to inject into the router when setup-ssh is true'
+    required: false
+    default: ''
+  cache:
+    description: 'Cache downloaded emulator binaries and prepared OpenWrt flash images via actions/cache'
+    required: false
+    default: 'true'
+  token:
+    description: 'GitHub token for GitHub Releases API requests (avoids anonymous rate limits)'
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  http-port:
+    description: 'Forwarded host port mapped to guest port 80 (if configured in lan-forwards)'
+  https-port:
+    description: 'Forwarded host port mapped to guest port 443 (if configured in lan-forwards)'
+  ssh-port:
+    description: 'Forwarded host port mapped to guest port 22 (if configured in lan-forwards)'
+  ssh-key:
+    description: 'Path to generated private SSH key (when setup-ssh=true and no ssh-public-key was provided)'
+  lan-ip:
+    description: 'Effective router LAN IP address'
+  console-sock:
+    description: 'Path to the serial console UNIX domain socket'
+  monitor-sock:
+    description: 'Path to the QEMU monitor UNIX domain socket'
+  console-log:
+    description: 'Path to the serial console log file'
+  emulator-dir:
+    description: 'Path to the unpacked Router-Emulator directory'
+  pid:
+    description: 'Process ID of the background emulator launcher'
+
+runs:
+  using: 'node24'
+  main: 'dist/index.cjs'
+  post: 'dist/post.cjs'
