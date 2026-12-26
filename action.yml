@@ -8,7 +8,7 @@ branding:
 
 inputs:
   preset:
-    description: 'Board preset name (from presets/*.ini, e.g. cudy-wr3000p-v1, zbtlink-zbt-wg3526-16m) or path to a custom .ini file'
+    description: 'Board preset name (from presets/*.ini, e.g. cudy-wr3000p-v1, zbtlink-zbt-wg3526-16m, or built-in keenetic-kn-1910 / keenetic-kn-3812) or path to a custom .ini file'
     required: false
     default: 'cudy-wr3000p-v1'
   emulator-version:
@@ -16,9 +16,25 @@ inputs:
     required: false
     default: 'latest'
   openwrt-version:
-    description: 'OpenWrt version to download and build flash for (e.g. 25.12.5, 24.10.0, snapshot). Ignored when dump-dir is set.'
+    description: 'OpenWrt version to download and build flash for (e.g. 25.12.5, 24.10.0, snapshot). Ignored when dump-dir or Keenetic mode is used.'
     required: false
     default: '25.12.5'
+  firmware-url:
+    description: 'URL to a KeeneticOS firmware .bin image (required for Keenetic presets without dump-dir, e.g. https://osvault.keenetic.net/KN-1910/5.02/KN-1910_stable_5.2.2_5.02.C.2.0-1.bin)'
+    required: false
+    default: ''
+  boot-url:
+    description: 'URL to a Keenetic bootloader (boot.bin for MIPS presets or BL2 preloader for ARM64 presets; required for Keenetic presets without dump-dir)'
+    required: false
+    default: ''
+  fip-url:
+    description: 'URL to a TF-A/U-Boot FIP image (required for ARM64 Keenetic presets such as keenetic-kn-3812 without dump-dir)'
+    required: false
+    default: ''
+  entware:
+    description: 'Direct http(s):// URL to an Entware installer .tar.gz to install into KeeneticOS storage:/ (e.g. mipsel-installer.tar.gz or aarch64-installer.tar.gz), or false to skip. Cached with the prepared flash image.'
+    required: false
+    default: 'false'
   dump-dir:
     description: 'Path to an existing flash dump directory (*mtdN* or *.emmc.img). Skips OpenWrt download/prepare.'
     required: false
@@ -56,15 +72,15 @@ inputs:
     required: false
     default: ''
   wait-for:
-    description: 'Boot readiness strategy: openwrt, console:<regex>, http:<path> (accepts 2xx/3xx/401/403), tcp:<port>, or none'
+    description: 'Boot readiness strategy: auto (keenetic for Keenetic presets/firmware-url, openwrt otherwise), openwrt, keenetic, console:<regex>, http:<path> (accepts 2xx/3xx/401/403), tcp:<port>, or none'
     required: false
-    default: 'openwrt'
+    default: 'auto'
   boot-timeout:
     description: 'Maximum seconds to wait for router readiness'
     required: false
     default: '480'
   setup-ssh:
-    description: 'Inject an SSH key into OpenWrt /etc/dropbear/authorized_keys over serial console (auto-generated for wait-for=openwrt when ssh-public-key is empty; requires ssh-public-key for wait-for=console:)'
+    description: 'Inject an SSH key into OpenWrt (/etc/dropbear/authorized_keys) or KeeneticOS Entware (/opt/root/.ssh/authorized_keys); auto-generates an ephemeral key when ssh-public-key is empty'
     required: false
     default: 'true'
   ssh-public-key:
@@ -86,7 +102,7 @@ outputs:
   https-port:
     description: 'Forwarded host port mapped to guest port 443 (if configured in lan-forwards)'
   ssh-port:
-    description: 'Forwarded host port mapped to guest port 22 (if configured in lan-forwards)'
+    description: 'Forwarded host port for SSH (guest :22 on OpenWrt, or Entware guest :222 on KeeneticOS when entware is enabled)'
   ssh-key:
     description: 'Path to generated private SSH key (when setup-ssh=true and no ssh-public-key was provided)'
   lan-ip:

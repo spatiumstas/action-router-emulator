@@ -12,6 +12,7 @@ export interface PresetData {
   name: string;
   contentHash: string;
   values: Record<string, string>;
+  extraQemuArgs?: string[];
 }
 
 export interface PortForward {

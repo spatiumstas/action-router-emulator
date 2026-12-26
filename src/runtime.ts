@@ -91,7 +91,10 @@ export async function waitForConsolePattern(
   );
 }
 
-function probeSshBannerOnce(port: number, attemptTimeoutMs: number): Promise<string | undefined> {
+export function probeSshBannerOnce(
+  port: number,
+  attemptTimeoutMs: number,
+): Promise<string | undefined> {
   return new Promise((resolve) => {
     const sock = net.createConnection({ host: '127.0.0.1', port });
     let data = '';

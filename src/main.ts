@@ -6,6 +6,23 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  allocateFreeTcpPort,
+  buildKeeneticNandDir,
+  driveKeeneticUboot,
+  ENTWARE_SSH_GUEST_PORT,
+  ensureEntwarePortForward,
+  getKeeneticBoard,
+  injectEntwareSshKey,
+  KEENETIC_DEFAULT_ADMIN_MD5,
+  KEENETIC_DEFAULT_ADMIN_NT,
+  resolveEntwareUrl,
+  runEntwarePasswordSshCommand,
+  runKeeneticCliCommands,
+  waitForEntwareInstall,
+  waitForKeeneticWanIp,
+  type KeeneticBoardSpec,
+} from './keenetic.ts';
+import {
   buildLanExtra,
   buildPrepareNandArgs,
   computeLanPortFixup,
@@ -25,6 +42,7 @@ import {
   findConsoleLog,
   isProcessAlive,
   runSerialConsoleCommand,
+  sendMonitorQuit,
   sleep,
   waitForConsolePattern,
   waitForHttp,
@@ -264,6 +282,256 @@ async function prepareFlashDir(
   return activeFlashDir;
 }
 
+async function stopQemuProcess(pid: number, monitorSock: string): Promise<void> {
+  if (!isProcessAlive(pid)) return;
+  const sent = await sendMonitorQuit(monitorSock);
+  const waitExit = async (ms: number): Promise<boolean> => {
+    const deadline = Date.now() + ms;
+    while (Date.now() < deadline) {
+      if (!isProcessAlive(pid)) return true;
+      await sleep(250);
+    }
+    return !isProcessAlive(pid);
+  };
+  let stopped = sent ? await waitExit(10000) : false;
+  if (!stopped) {
+    try {
+      process.kill(-pid, 'SIGTERM');
+    } catch {
+      try {
+        process.kill(pid, 'SIGTERM');
+      } catch {
+        return;
+      }
+    }
+    stopped = await waitExit(5000);
+  }
+  if (!stopped) {
+    try {
+      process.kill(-pid, 'SIGKILL');
+    } catch {
+      try {
+        process.kill(pid, 'SIGKILL');
+      } catch {
+        return;
+      }
+    }
+    await waitExit(2000);
+  }
+}
+
+async function bootstrapKeeneticEntware(
+  emulatorDir: string,
+  preset: PresetData,
+  board: KeeneticBoardSpec,
+  flashDir: string,
+  entwareUrl: string,
+  runDir: string,
+  remainingMs: () => number,
+): Promise<void> {
+  ensureHostPackages(['python3']);
+
+  const bootDir = path.join(runDir, 'entware-bootstrap');
+  const bootLogDir = path.join(bootDir, 'logs');
+  fs.mkdirSync(bootLogDir, { recursive: true });
+  const bootConSock = path.join(bootDir, 'con.sock');
+  const bootMonSock = path.join(bootDir, 'mon.sock');
+  const bootLauncherLog = path.join(bootDir, 'launcher.log');
+
+  const httpPort = await allocateFreeTcpPort();
+  let entwarePort = await allocateFreeTcpPort();
+  while (entwarePort === httpPort) {
+    entwarePort = await allocateFreeTcpPort();
+  }
+
+  const emuArgs: string[] = [
+    path.join(emulatorDir, 'emulator.sh'),
+    '-P',
+    preset.filePath,
+    '-n',
+    flashDir,
+    '-w',
+    'user',
+    '-l',
+    'user',
+    '-u',
+    'none',
+    '-S',
+    bootConSock,
+    '-m',
+    bootMonSock,
+    '-L',
+    bootLogDir,
+    '-o',
+    `lan-forwards=${httpPort}:80;${entwarePort}:${ENTWARE_SSH_GUEST_PORT}`,
+    ...(preset.extraQemuArgs?.length ? ['--', ...preset.extraQemuArgs] : []),
+  ];
+
+  core.info(`Bootstrapping Entware (${entwareUrl}) in temporary QEMU instance...`);
+  const fd = fs.openSync(bootLauncherLog, 'a');
+  const child = spawn('bash', emuArgs, {
+    cwd: emulatorDir,
+    detached: true,
+    stdio: ['ignore', fd, fd],
+  });
+  fs.closeSync(fd);
+  child.unref();
+
+  if (!child.pid) {
+    throw new Error('Failed to start KeeneticOS bootstrap emulator process');
+  }
+  const bootPid = child.pid;
+
+  try {
+    if (board.ubootBootCommands?.length) {
+      core.info(`Driving U-Boot boot sequence for '${preset.key}' (Entware bootstrap)...`);
+      await driveKeeneticUboot(bootConSock, board.ubootBootCommands, remainingMs(), bootPid);
+    }
+    await waitForHttp(httpPort, '/rci/show/version', remainingMs(), bootPid, bootLogDir, bootLauncherLog);
+    const wanIp = await waitForKeeneticWanIp(httpPort, Math.min(remainingMs(), 45000), bootPid);
+    core.info(`KeeneticOS bootstrap WAN ready (${wanIp}); configuring CLI and starting Entware install...`);
+
+    await runKeeneticCliCommands(
+      bootConSock,
+      [
+        'easyconfig disable',
+        'user admin',
+        `password md5 ${KEENETIC_DEFAULT_ADMIN_MD5}`,
+        `password nt ${KEENETIC_DEFAULT_ADMIN_NT}`,
+        'exit',
+        'system configuration save',
+        `opkg disk storage:/ ${entwareUrl}`,
+        'system configuration save',
+      ],
+      Math.min(remainingMs(), 90000),
+    );
+
+    const banner = await waitForEntwareInstall(entwarePort, bootLogDir, remainingMs(), bootPid);
+    core.info(`Entware Dropbear ready (${banner}); waiting for installer [5/5] to finish...`);
+    // Dropbear starts at step [4/5]; wait until [5/5] removes doinstall and sets initrc, then flush UBIFS.
+    runEntwarePasswordSshCommand(
+      entwarePort,
+      'i=0; while [ -e /opt/etc/init.d/doinstall ] && [ $i -lt 60 ]; do sleep 1; i=$((i+1)); done; ' +
+        "ndmc -c 'opkg initrc /opt/etc/init.d/rc.unslung' >/dev/null 2>&1 || true; " +
+        "ndmc -c 'system configuration save' >/dev/null 2>&1 || true; " +
+        'sleep 2; sync',
+    );
+    core.info('Entware installation finalized; stopping bootstrap QEMU before caching flash...');
+  } finally {
+    await stopQemuProcess(bootPid, bootMonSock);
+    fs.rmSync(bootDir, { recursive: true, force: true });
+  }
+}
+
+async function prepareKeeneticFlashDir(
+  emulatorDir: string,
+  preset: PresetData,
+  board: KeeneticBoardSpec,
+  bootUrl: string,
+  fipUrl: string,
+  firmwareUrl: string,
+  entwareUrl: string | undefined,
+  runDir: string,
+  binaryVersion: string,
+  arch: string,
+  token: string,
+  useCache: boolean,
+  remainingMs: () => number,
+): Promise<string> {
+  const activeFlashDir = path.join(runDir, 'flash');
+  if (!/^https?:\/\//i.test(bootUrl)) {
+    throw new Error(
+      `Preset '${preset.key}' requires 'boot-url' (http(s):// URL to bootloader) when 'dump-dir' is not set`,
+    );
+  }
+  if (board.fipSize && !/^https?:\/\//i.test(fipUrl)) {
+    throw new Error(
+      `Preset '${preset.key}' requires 'fip-url' (http(s):// URL to TF-A/U-Boot FIP) when 'dump-dir' is not set`,
+    );
+  }
+  if (!/^https?:\/\//i.test(firmwareUrl)) {
+    throw new Error(
+      `Preset '${preset.key}' requires 'firmware-url' (http(s):// URL to KeeneticOS .bin) when 'dump-dir' is not set`,
+    );
+  }
+
+  const keyHash = crypto
+    .createHash('sha256')
+    .update(`${bootUrl}|${fipUrl ? `${fipUrl}|` : ''}${firmwareUrl}|${entwareUrl ?? ''}`)
+    .digest('hex')
+    .slice(0, 12);
+  const flashCacheKey = `router-emu-keenetic-v1-${preset.key}-${preset.contentHash}-${keyHash}-b${binaryVersion}-${arch}`;
+  const cachedFlashDir = path.join(
+    process.env.RUNNER_TEMP || os.tmpdir(),
+    'router-emulator-flash',
+    `${preset.key}-${keyHash}`,
+  );
+
+  if (useCache) {
+    try {
+      const hit = await cache.restoreCache([cachedFlashDir], flashCacheKey);
+      if (hit && fs.existsSync(cachedFlashDir) && fs.readdirSync(cachedFlashDir).length > 0) {
+        core.info(`Restored prepared KeeneticOS flash from cache (${flashCacheKey})`);
+        fs.cpSync(cachedFlashDir, activeFlashDir, { recursive: true });
+        return activeFlashDir;
+      }
+    } catch (err) {
+      core.warning(`Failed to restore KeeneticOS flash cache: ${(err as Error).message}`);
+    }
+  }
+
+  const dlDir = path.join(runDir, 'keenetic-dl');
+  fs.mkdirSync(dlDir, { recursive: true });
+  const bootPath = path.join(dlDir, 'boot.bin');
+  const firmwarePath = path.join(dlDir, 'firmware.bin');
+
+  core.info(`Downloading Keenetic bootloader: ${bootUrl}`);
+  await downloadFile(bootUrl, bootPath, token);
+  let fipBin: Buffer | undefined;
+  if (board.fipSize) {
+    const fipPath = path.join(dlDir, 'fip.bin');
+    core.info(`Downloading Keenetic FIP: ${fipUrl}`);
+    await downloadFile(fipUrl, fipPath, token);
+    fipBin = fs.readFileSync(fipPath);
+  }
+  core.info(`Downloading KeeneticOS firmware: ${firmwareUrl}`);
+  await downloadFile(firmwareUrl, firmwarePath, token);
+
+  const bootBin = fs.readFileSync(bootPath);
+  const firmwareBin = fs.readFileSync(firmwarePath);
+  const { footerInfo } = buildKeeneticNandDir(board, bootBin, firmwareBin, cachedFlashDir, fipBin);
+  core.info(
+    `Built ${board.flashMb} MB Keenetic NAND for '${preset.key}'${footerInfo ? ` (${footerInfo})` : ''}`,
+  );
+  fs.rmSync(dlDir, { recursive: true, force: true });
+
+  if (entwareUrl) {
+    await bootstrapKeeneticEntware(
+      emulatorDir,
+      preset,
+      board,
+      cachedFlashDir,
+      entwareUrl,
+      runDir,
+      remainingMs,
+    );
+  }
+
+  if (useCache) {
+    try {
+      const cacheId = await cache.saveCache([cachedFlashDir], flashCacheKey);
+      if (cacheId !== -1) {
+        core.info(`Saved prepared KeeneticOS flash to cache (${flashCacheKey})`);
+      }
+    } catch (err) {
+      core.warning(`Failed to save KeeneticOS flash cache: ${(err as Error).message}`);
+    }
+  }
+
+  fs.cpSync(cachedFlashDir, activeFlashDir, { recursive: true });
+  return activeFlashDir;
+}
+
 function generateEphemeralSshKey(runDir: string): { privateKeyPath: string; publicKey: string } {
   const privateKeyPath = path.join(runDir, 'id_ed25519');
   execFileSync('ssh-keygen', ['-t', 'ed25519', '-N', '', '-C', 'action-router-emulator', '-f', privateKeyPath], {
@@ -304,6 +572,10 @@ async function run(): Promise<void> {
   const presetInput = core.getInput('preset') || 'cudy-wr3000p-v1';
   const emulatorVersion = core.getInput('emulator-version') || 'latest';
   const openwrtVersion = core.getInput('openwrt-version') || '25.12.5';
+  const firmwareUrlInput = core.getInput('firmware-url').trim();
+  const bootUrlInput = core.getInput('boot-url').trim();
+  const fipUrlInput = core.getInput('fip-url').trim();
+  const entwareInput = core.getInput('entware').trim();
   const dumpDirInput = core.getInput('dump-dir').trim();
   const wanMode = core.getInput('wan-mode') || 'offline';
   const lanMode = core.getInput('lan-mode') || 'user';
@@ -313,7 +585,7 @@ async function run(): Promise<void> {
   const usbDirInput = core.getInput('usb-dir').trim();
   const wanExtra = core.getInput('wan-extra');
   const lanExtra = core.getInput('lan-extra');
-  const waitFor = (core.getInput('wait-for') || 'openwrt').trim();
+  const rawWaitFor = (core.getInput('wait-for') || 'auto').trim();
   const bootTimeoutSec = Number(core.getInput('boot-timeout') || '480');
   const setupSsh = core.getBooleanInput('setup-ssh');
   const sshPublicKeyInput = core.getInput('ssh-public-key').trim();
@@ -330,15 +602,13 @@ async function run(): Promise<void> {
     throw new Error(`Invalid boot-timeout '${bootTimeoutSec}': expected positive number of seconds`);
   }
 
-  const forwards = lanMode === 'user' ? parseLanForwards(lanForwardsRaw) : [];
+  let forwards = lanMode === 'user' ? parseLanForwards(lanForwardsRaw) : [];
 
   const { emulatorDir, binaryVersion, arch } = await ensureEmulatorInstalled(
     emulatorVersion,
     token,
     useCache,
   );
-  const preset = resolvePresetFile(emulatorDir, presetInput);
-  core.info(`Using preset '${preset.key}' (${preset.name})`);
 
   // Keep socket paths under /tmp with a short unique name to stay well below
   // Linux's 108-byte UNIX_PATH_MAX limit regardless of repository path length.
@@ -347,20 +617,61 @@ async function run(): Promise<void> {
   const logDir = path.join(runDir, 'logs');
   fs.mkdirSync(logDir, { recursive: true });
 
+  const preset = resolvePresetFile(emulatorDir, presetInput, runDir);
+  core.info(`Using preset '${preset.key}' (${preset.name})`);
+
+  const keeneticBoard = getKeeneticBoard(preset.key);
+  if ((firmwareUrlInput || bootUrlInput || fipUrlInput) && !keeneticBoard && !dumpDirInput) {
+    throw new Error(
+      `Preset '${preset.key}' does not support automatic KeeneticOS NAND assembly via firmware-url/boot-url/fip-url. Use a supported Keenetic preset (keenetic-kn-1910, keenetic-kn-3812) or provide dump-dir.`,
+    );
+  }
+
+  const isKeenetic = Boolean(keeneticBoard) || rawWaitFor === 'keenetic';
+  const waitFor = rawWaitFor === 'auto' ? (isKeenetic ? 'keenetic' : 'openwrt') : rawWaitFor;
+  const entwareUrl = resolveEntwareUrl(entwareInput);
+  if (entwareUrl && !isKeenetic) {
+    throw new Error(`'entware' is only supported for KeeneticOS presets/wait-for=keenetic`);
+  }
+  if (entwareUrl && lanMode === 'user') {
+    forwards = ensureEntwarePortForward(forwards);
+  }
+
   const consoleSock = path.join(runDir, 'con.sock');
   const monitorSock = path.join(runDir, 'mon.sock');
   const launcherLog = path.join(runDir, 'launcher.log');
 
-  const activeFlashDir = await prepareFlashDir(
-    emulatorDir,
-    preset,
-    openwrtVersion,
-    dumpDirInput,
-    runDir,
-    binaryVersion,
-    arch,
-    useCache,
-  );
+  const timeoutMs = bootTimeoutSec * 1000;
+  const startedAt = Date.now();
+  const remainingMs = () => Math.max(1000, timeoutMs - (Date.now() - startedAt));
+
+  const activeFlashDir =
+    !dumpDirInput && keeneticBoard
+      ? await prepareKeeneticFlashDir(
+          emulatorDir,
+          preset,
+          keeneticBoard,
+          bootUrlInput,
+          fipUrlInput,
+          firmwareUrlInput,
+          entwareUrl,
+          runDir,
+          binaryVersion,
+          arch,
+          token,
+          useCache,
+          remainingMs,
+        )
+      : await prepareFlashDir(
+          emulatorDir,
+          preset,
+          openwrtVersion,
+          dumpDirInput,
+          runDir,
+          binaryVersion,
+          arch,
+          useCache,
+        );
 
   const effectiveLanIp = lanIpOverride || preset.values['lan-ip'] || '192.168.1.1';
   const effectiveLanExtra =
@@ -398,6 +709,9 @@ async function run(): Promise<void> {
   if (overrides.length > 0) {
     emuArgs.push('-o', overrides.join(','));
   }
+  if (preset.extraQemuArgs && preset.extraQemuArgs.length > 0) {
+    emuArgs.push('--', ...preset.extraQemuArgs);
+  }
 
   core.info(`Starting emulator: bash ${emuArgs.join(' ')}`);
   const launcherFd = fs.openSync(launcherLog, 'a');
@@ -425,13 +739,15 @@ async function run(): Promise<void> {
   core.saveState(STATE.LAUNCHER_LOG, launcherLog);
   core.saveState(STATE.RUN_DIR, runDir);
 
-  const timeoutMs = bootTimeoutSec * 1000;
-  const startedAt = Date.now();
-  const remainingMs = () => Math.max(1000, timeoutMs - (Date.now() - startedAt));
+  if (!dumpDirInput && keeneticBoard?.ubootBootCommands?.length) {
+    core.info(`Driving U-Boot boot sequence for '${preset.key}'...`);
+    await driveKeeneticUboot(consoleSock, keeneticBoard.ubootBootCommands, remainingMs(), pid);
+  }
 
   const httpPort = findHostPort(forwards, 80);
   const httpsPort = findHostPort(forwards, 443);
-  const sshPort = findHostPort(forwards, 22);
+  const entwareSshPort = findHostPort(forwards, ENTWARE_SSH_GUEST_PORT);
+  const sshPort = entwareUrl ? entwareSshPort : findHostPort(forwards, 22);
   let generatedKeyPath = '';
 
   if (waitFor === 'openwrt') {
@@ -458,6 +774,50 @@ async function run(): Promise<void> {
       core.info('Injecting SSH public key via serial console...');
       await injectSshKey(consoleSock, pubKey);
       core.info('SSH key installed in /etc/dropbear/authorized_keys');
+    }
+  } else if (waitFor === 'keenetic') {
+    if (entwareUrl && lanMode === 'user' && entwareSshPort) {
+      core.info(`Waiting for KeeneticOS Entware SSH on 127.0.0.1:${entwareSshPort}...`);
+      const banner = await waitForSshBanner(entwareSshPort, remainingMs(), pid, logDir, launcherLog);
+      core.info(`Entware SSH ready (${banner}) in ${Math.round((Date.now() - startedAt) / 1000)}s`);
+
+      if (httpPort) {
+        await waitForHttp(httpPort, '/rci/show/version', remainingMs(), pid, logDir, launcherLog);
+      }
+
+      if (setupSsh) {
+        ensureHostPackages(['python3']);
+        let pubKey = sshPublicKeyInput;
+        if (!pubKey) {
+          const gen = generateEphemeralSshKey(runDir);
+          generatedKeyPath = gen.privateKeyPath;
+          pubKey = gen.publicKey;
+        }
+        core.info('Injecting SSH public key into Entware Dropbear...');
+        injectEntwareSshKey(entwareSshPort, pubKey);
+        core.info('SSH key installed in Entware authorized_keys');
+      }
+    } else if (lanMode === 'user' && httpPort) {
+      core.info(`Waiting for KeeneticOS HTTP/RCI on 127.0.0.1:${httpPort}/rci/show/version...`);
+      const status = await waitForHttp(
+        httpPort,
+        '/rci/show/version',
+        remainingMs(),
+        pid,
+        logDir,
+        launcherLog,
+      );
+      core.info(`KeeneticOS RCI ready (status ${status}) in ${Math.round((Date.now() - startedAt) / 1000)}s`);
+    } else {
+      core.info('Waiting for KeeneticOS NDM startup on console...');
+      await waitForConsolePattern(
+        logDir,
+        launcherLog,
+        /Http::Manager: updated configuration|dropbear: Started version/i,
+        remainingMs(),
+        pid,
+      );
+      core.info(`KeeneticOS console ready in ${Math.round((Date.now() - startedAt) / 1000)}s`);
     }
   } else if (waitFor.startsWith('console:')) {
     const rawPattern = waitFor.slice('console:'.length);
@@ -489,7 +849,7 @@ async function run(): Promise<void> {
     }
   } else {
     throw new Error(
-      `Invalid wait-for '${waitFor}': expected openwrt, console:<regex>, http:<path>, tcp:<port>, or none`,
+      `Invalid wait-for '${waitFor}': expected auto, openwrt, keenetic, console:<regex>, http:<path>, tcp:<port>, or none`,
     );
   }
 

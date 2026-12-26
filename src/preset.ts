@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { getKeeneticBoard, KEENETIC_BOARDS } from './keenetic.ts';
 import type { PortForward, PresetData } from './types.ts';
 
 // Mirrors hw/arm/filogic/flash_chips.h as a
@@ -50,7 +51,11 @@ export function hashPresetContent(content: string): string {
   return crypto.createHash('sha256').update(content.replace(/\r\n/g, '\n')).digest('hex').slice(0, 12);
 }
 
-export function resolvePresetFile(emulatorDir: string, presetInput: string): PresetData {
+export function resolvePresetFile(
+  emulatorDir: string,
+  presetInput: string,
+  builtinOutDir?: string,
+): PresetData {
   const candidates = [
     path.resolve(presetInput),
     path.join(emulatorDir, 'presets', `${presetInput}.ini`),
@@ -78,26 +83,44 @@ export function resolvePresetFile(emulatorDir: string, presetInput: string): Pre
   }
 
   if (!foundPath) {
-    const available = fs.existsSync(presetsDir)
+    const builtin = getKeeneticBoard(presetInput);
+    if (builtin) {
+      const outDir = builtinOutDir ?? emulatorDir;
+      fs.mkdirSync(outDir, { recursive: true });
+      const filePath = path.join(outDir, `${builtin.key}.ini`);
+      fs.writeFileSync(filePath, builtin.iniContent, 'utf8');
+      const values = parsePresetIni(builtin.iniContent);
+      return {
+        filePath,
+        key: builtin.key,
+        name: values.name || builtin.key,
+        contentHash: hashPresetContent(builtin.iniContent),
+        values,
+        extraQemuArgs: builtin.extraQemuArgs,
+      };
+    }
+
+    const upstream = fs.existsSync(presetsDir)
       ? fs
           .readdirSync(presetsDir)
           .filter((f) => f.endsWith('.ini'))
           .map((f) => f.replace(/\.ini$/, ''))
-          .sort()
-          .join(', ')
-      : '(none)';
+      : [];
+    const available = [...new Set([...upstream, ...Object.keys(KEENETIC_BOARDS)])].sort().join(', ') || '(none)';
     throw new Error(`Preset '${presetInput}' not found. Available presets: ${available}`);
   }
 
   const rawContent = fs.readFileSync(foundPath, 'utf8');
   const values = parsePresetIni(rawContent);
   const key = path.basename(foundPath, '.ini');
+  const keenetic = getKeeneticBoard(key);
   return {
     filePath: foundPath,
     key,
     name: values.name || key,
     contentHash: hashPresetContent(rawContent),
     values,
+    extraQemuArgs: keenetic?.extraQemuArgs,
   };
 }
 
