@@ -8,6 +8,7 @@ import {
   probeSshBannerOnce,
   sleep,
   stripAnsi,
+  tailFile,
 } from './runtime.ts';
 import type { PortForward } from './types.ts';
 
@@ -418,26 +419,36 @@ export async function waitForKeeneticWanIp(
   throw new Error('Timed out waiting for KeeneticOS WAN interface to obtain a DHCP address');
 }
 
+export class EntwareDownloadError extends Error {}
+
 export async function waitForEntwareInstall(
   entwarePort: number,
   logDir: string,
   timeoutMs: number,
   pid: number,
+  logOffset = 0,
 ): Promise<string> {
+  const withConsoleTail = (msg: string): string => {
+    const logFile = findConsoleLog(logDir);
+    const tail = logFile ? tailFile(logFile, 2048).trim() : '';
+    return tail ? `${msg}\n--- console log ---\n${tail}` : msg;
+  };
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (!isProcessAlive(pid)) {
-      throw new Error('KeeneticOS emulator exited during Entware installation');
+      throw new Error(withConsoleTail('KeeneticOS emulator exited during Entware installation'));
     }
     const logFile = findConsoleLog(logDir);
     if (logFile && fs.existsSync(logFile)) {
-      const content = stripAnsi(fs.readFileSync(logFile, 'latin1'));
+      const content = stripAnsi(fs.readFileSync(logFile, 'latin1').slice(logOffset));
       const errMatch = content.match(/installer:\s*Critical error:[^\n]*/i);
       if (errMatch) {
-        throw new Error(`Entware installer failed: ${errMatch[0]}`);
+        throw new Error(withConsoleTail(`Entware installer failed: ${errMatch[0]}`));
       }
       if (/Opkg::Manager:.*unable to download a file/i.test(content)) {
-        throw new Error('Entware download failed (check WAN internet access and installer URL)');
+        throw new EntwareDownloadError(
+          withConsoleTail('Entware download failed (check WAN internet access and installer URL)'),
+        );
       }
     }
     const banner = await probeSshBannerOnce(entwarePort, 2000);
@@ -445,7 +456,9 @@ export async function waitForEntwareInstall(
     await sleep(2000);
   }
   throw new Error(
-    `Timed out after ${Math.round(timeoutMs / 1000)}s waiting for Entware Dropbear SSH on 127.0.0.1:${entwarePort}`,
+    withConsoleTail(
+      `Timed out after ${Math.round(timeoutMs / 1000)}s waiting for Entware Dropbear SSH on 127.0.0.1:${entwarePort}`,
+    ),
   );
 }
 

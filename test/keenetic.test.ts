@@ -1,14 +1,17 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import {
   buildKeeneticNandDir,
+  EntwareDownloadError,
   ensureEntwarePortForward,
   getKeeneticBoard,
   resolveEntwareUrl,
   stripKeeneticFooter,
+  waitForEntwareInstall,
 } from '../src/keenetic.ts';
 import { parseLanForwards, resolvePresetFile } from '../src/preset.ts';
 
@@ -196,6 +199,41 @@ test('buildKeeneticNandDir writes 256 MB ARM64 NAND with BL2, FIP, Firmware_1, a
       fs.closeSync(fd);
     }
   } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('waitForEntwareInstall includes console tail on download error and respects logOffset on retry', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'keenetic-entware-test-'));
+  const srv = net.createServer((sock) => {
+    sock.end('SSH-2.0-dropbear_2024.86\r\n');
+  });
+  try {
+    await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve));
+    const addr = srv.address();
+    assert.ok(addr && typeof addr !== 'string');
+
+    const logFile = path.join(tmpDir, 'console_2027-01-01.log');
+    const firstAttemptLog =
+      'Opkg::Manager: failed to resolve host\nOpkg::Manager: /storage: unable to download a file.\n';
+    fs.writeFileSync(logFile, firstAttemptLog);
+
+    await assert.rejects(
+      () => waitForEntwareInstall(addr.port, tmpDir, 5000, process.pid, 0),
+      (err: unknown) => {
+        assert.ok(err instanceof EntwareDownloadError);
+        assert.match(err.message, /--- console log ---/);
+        assert.match(err.message, /failed to resolve host/);
+        return true;
+      },
+    );
+
+    const logOffset = fs.statSync(logFile).size;
+    fs.appendFileSync(logFile, 'Opkg::Manager: /storage: download succeeded.\n');
+    const banner = await waitForEntwareInstall(addr.port, tmpDir, 5000, process.pid, logOffset);
+    assert.equal(banner, 'SSH-2.0-dropbear_2024.86');
+  } finally {
+    srv.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

@@ -10,6 +10,7 @@ import {
   buildKeeneticNandDir,
   driveKeeneticUboot,
   ENTWARE_SSH_GUEST_PORT,
+  EntwareDownloadError,
   ensureEntwarePortForward,
   getKeeneticBoard,
   injectEntwareSshKey,
@@ -258,11 +259,27 @@ async function prepareFlashDir(
     cachedFlashDir,
     discoveredChips,
   );
+  const firmwareCacheDir = path.join(emulatorDir, 'firmware', effectiveOpenwrt);
+  const maxPrepareAttempts = 3;
   core.info(`Preparing OpenWrt ${effectiveOpenwrt} flash for preset '${preset.key}'...`);
-  execFileSync('bash', [path.join(emulatorDir, 'tools', 'prepare-nand.sh'), ...prepareArgs], {
-    cwd: emulatorDir,
-    stdio: 'inherit',
-  });
+  for (let attempt = 1; attempt <= maxPrepareAttempts; attempt++) {
+    try {
+      execFileSync('bash', [path.join(emulatorDir, 'tools', 'prepare-nand.sh'), ...prepareArgs], {
+        cwd: emulatorDir,
+        stdio: 'inherit',
+      });
+      break;
+    } catch (err) {
+      if (attempt >= maxPrepareAttempts) throw err;
+      const delaySec = attempt * 5;
+      core.warning(
+        `prepare-nand.sh failed (attempt ${attempt}/${maxPrepareAttempts}): ${(err as Error).message}; clearing downloaded firmware and retrying in ${delaySec}s...`,
+      );
+      fs.rmSync(firmwareCacheDir, { recursive: true, force: true });
+      fs.rmSync(cachedFlashDir, { recursive: true, force: true });
+      await sleep(delaySec * 1000);
+    }
+  }
 
   if (useCache) {
     try {
@@ -325,7 +342,7 @@ async function bootstrapKeeneticEntware(
   flashDir: string,
   entwareUrl: string,
   runDir: string,
-  remainingMs: () => number,
+  timeoutMs: number,
 ): Promise<void> {
   ensureHostPackages(['python3']);
 
@@ -379,6 +396,8 @@ async function bootstrapKeeneticEntware(
     throw new Error('Failed to start KeeneticOS bootstrap emulator process');
   }
   const bootPid = child.pid;
+  const bootStartedAt = Date.now();
+  const remainingMs = () => Math.max(1000, timeoutMs - (Date.now() - bootStartedAt));
 
   try {
     if (board.ubootBootCommands?.length) {
@@ -398,13 +417,42 @@ async function bootstrapKeeneticEntware(
         `password nt ${KEENETIC_DEFAULT_ADMIN_NT}`,
         'exit',
         'system configuration save',
-        `opkg disk storage:/ ${entwareUrl}`,
-        'system configuration save',
       ],
       Math.min(remainingMs(), 90000),
     );
 
-    const banner = await waitForEntwareInstall(entwarePort, bootLogDir, remainingMs(), bootPid);
+    const maxEntwareAttempts = 3;
+    let banner = '';
+    for (let attempt = 1; attempt <= maxEntwareAttempts; attempt++) {
+      const bootConsoleLog = findConsoleLog(bootLogDir);
+      const logOffset =
+        bootConsoleLog && fs.existsSync(bootConsoleLog) ? fs.statSync(bootConsoleLog).size : 0;
+      const opkgCmds = [
+        ...(attempt > 1 ? ['no opkg disk'] : []),
+        `opkg disk storage:/ ${entwareUrl}`,
+        'system configuration save',
+      ];
+      await runKeeneticCliCommands(bootConSock, opkgCmds, Math.min(remainingMs(), 90000));
+      try {
+        banner = await waitForEntwareInstall(
+          entwarePort,
+          bootLogDir,
+          remainingMs(),
+          bootPid,
+          logOffset,
+        );
+        break;
+      } catch (err) {
+        if (!(err instanceof EntwareDownloadError) || attempt >= maxEntwareAttempts) {
+          throw err;
+        }
+        const delaySec = attempt * 5;
+        core.warning(
+          `Entware download failed (attempt ${attempt}/${maxEntwareAttempts}); retrying in ${delaySec}s...`,
+        );
+        await sleep(delaySec * 1000);
+      }
+    }
     core.info(`Entware Dropbear ready (${banner}); waiting for installer [5/5] to finish...`);
     // Dropbear starts at step [4/5]; wait until [5/5] removes doinstall and sets initrc, then flush UBIFS.
     runEntwarePasswordSshCommand(
@@ -434,7 +482,7 @@ async function prepareKeeneticFlashDir(
   arch: string,
   token: string,
   useCache: boolean,
-  remainingMs: () => number,
+  timeoutMs: number,
 ): Promise<string> {
   const activeFlashDir = path.join(runDir, 'flash');
   if (!/^https?:\/\//i.test(bootUrl)) {
@@ -511,7 +559,7 @@ async function prepareKeeneticFlashDir(
       cachedFlashDir,
       entwareUrl,
       runDir,
-      remainingMs,
+      timeoutMs,
     );
   }
 
@@ -640,8 +688,6 @@ async function run(): Promise<void> {
   const launcherLog = path.join(runDir, 'launcher.log');
 
   const timeoutMs = bootTimeoutSec * 1000;
-  const startedAt = Date.now();
-  const remainingMs = () => Math.max(1000, timeoutMs - (Date.now() - startedAt));
 
   const activeFlashDir =
     !dumpDirInput && keeneticBoard
@@ -658,7 +704,7 @@ async function run(): Promise<void> {
           arch,
           token,
           useCache,
-          remainingMs,
+          timeoutMs,
         )
       : await prepareFlashDir(
           emulatorDir,
@@ -730,6 +776,9 @@ async function run(): Promise<void> {
   core.saveState(STATE.MONITOR_SOCK, monitorSock);
   core.saveState(STATE.LAUNCHER_LOG, launcherLog);
   core.saveState(STATE.RUN_DIR, runDir);
+
+  const startedAt = Date.now();
+  const remainingMs = () => Math.max(1000, timeoutMs - (Date.now() - startedAt));
 
   if (!dumpDirInput && keeneticBoard?.ubootBootCommands?.length) {
     core.info(`Driving U-Boot boot sequence for '${preset.key}'...`);
